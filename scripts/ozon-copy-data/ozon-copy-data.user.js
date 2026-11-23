@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ozon Copy Data
 // @namespace    https://github.com/qFamouse/
-// @version      2.0
+// @version      2.0.1
 // @description  Copies data from an Ozon product card or directly from catalog/search tiles
 // @description:ru Копирование данных с карточки товара Ozon и прямо из каталога/поиска
 // @author       Famouse
@@ -107,7 +107,7 @@
 
     // ─── Лог для диагностики ──────────────────────────────────────────────────
 
-    const VERSION = '2.0';
+    const VERSION = '2.0.1';
     const LOG = [];
     const scrollSources = new Set();
     let debugOn = !!GM_getValue('ozon_copy_debug', false);
@@ -365,7 +365,8 @@
     async function fetchJson(url, opts = {}) {
         const headers = { accept: 'application/json', 'x-o3-app-name': 'dweb_client' };
         if (opts.body) headers['content-type'] = 'application/json';
-        const r = await fetch(url, {
+        // Firefox: в песочнице userscript относительные адреса в fetch не работают («is not a valid URL») — нужен абсолютный
+        const r = await fetch(new URL(url, location.href).href, {
             credentials: 'include',
             method: opts.method || 'GET',
             headers,
@@ -529,7 +530,7 @@
 
             // Запасной вариант: скачать HTML страницы и разобрать как DOM
             if (!live && !data.title) {
-                const html = await (await fetch(path, { credentials: 'include' })).text();
+                const html = await (await fetch(new URL(path, location.href).href, { credentials: 'include' })).text();
                 const doc = new DOMParser().parseFromString(html, 'text/html');
                 fill(data, extractFromDom(doc, location.origin + path));
             }
