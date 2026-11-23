@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FreeTP Fast Download + Magnet
 // @namespace    https://github.com/qFamouse/
-// @version      1.0
+// @version      1.1
 // @description  Skips the waiting timer on freetp.org, reveals the .torrent download button instantly and adds a matching magnet button built from the torrent itself
 // @description:ru Пропуск таймера на freetp.org: кнопка скачивания .torrent видна сразу, рядом — кнопка magnet в стиле сайта
 // @author       Famouse
@@ -172,7 +172,7 @@
         const url = downloadUrl();
         if (!url) throw new Error('не найдена ссылка на файл');
 
-        const res = await fetch(url, { credentials: 'same-origin' });
+        const res = await fetch(new URL(url, location.href).href, { credentials: 'same-origin' });
         if (!res.ok) throw new Error('HTTP ' + res.status);
 
         const bytes = new Uint8Array(await res.arrayBuffer());
