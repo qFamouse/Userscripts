@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name           Steam Workshop Copy ID
 // @namespace      https://github.com/qFamouse/
-// @version        2.2
+// @version        2.3
 // @description    Copy Steam Workshop item IDs: one-click chip on every card, multi-select with a floating panel (kept between pages), custom separator, collections support (copy IDs of all mods inside a collection), collapsible panel (remembers its state), auto mode that selects every item and flips through pages
 // @description:ru Копирование ID предметов Мастерской Steam: чип на каждой карточке, множественный выбор с плавающей панелью (сохраняется между страницами), выбор разделителя, поддержка коллекций (ID всех модов внутри коллекции), сворачиваемая панель (состояние запоминается), авторежим: выбрать все моды и листать страницы
 // @author         Famouse
@@ -380,7 +380,7 @@
     }
 
     async function fetchCollectionMods(id) {
-        const res = await fetch(`/sharedfiles/filedetails/?id=${id}`, { credentials: 'same-origin' });
+        const res = await fetch(new URL(`/sharedfiles/filedetails/?id=${id}`, location.href).href, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
         const ids = parseCollectionItems(doc);
