@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Wildberries Copy Data
 // @namespace    https://github.com/qFamouse/
-// @version      1.0
+// @version      1.1
 // @description  Copies data from a Wildberries product card or directly from catalog/search tiles
 // @description:ru Копирование данных с карточки товара Wildberries и прямо из каталога/поиска
 // @author       Famouse
@@ -232,7 +232,7 @@
     // ─── 2. Цена/бренд/продавец/рейтинг: /__internal/u-card/cards/v4/detail ───
 
     async function fetchJson(url, opts = {}) {
-        const r = await fetch(url, {
+        const r = await fetch(new URL(url, location.href).href, {
             credentials: 'include',
             method: opts.method || 'GET',
             headers: { accept: 'application/json' },
@@ -317,7 +317,7 @@
                     ontimeout: () => resolve(null)
                 });
             } else {
-                fetch(url).then(r => r.ok ? r.text() : null).then(resolve, () => resolve(null));
+                fetch(new URL(url, location.href).href).then(r => r.ok ? r.text() : null).then(resolve, () => resolve(null));
             }
         });
     }
