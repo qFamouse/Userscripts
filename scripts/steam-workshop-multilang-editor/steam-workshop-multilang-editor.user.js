@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name           Steam Workshop Multilang Editor
 // @namespace      https://github.com/qFamouse/
-// @version        1.15.0
+// @version        1.15.1
 // @description    In-page editor for a Steam Workshop item's title and description in all languages at once: sections, bulk editing of numbers, versions, links, names and flags across languages, diff, batch saving, save history
 // @description:ru Встроенный редактор названия и описания мода в Мастерской Steam сразу для всех языков: секции, быстрая правка чисел, версий, ссылок, названий и флагов во всех языках, diff, пакетное сохранение, история сохранений
 // @author         Famouse
@@ -2232,7 +2232,7 @@ async function fetchLang(lid, tries = 3) {
   let last;
   for (let a = 0; a < tries; a++) {
     try {
-      const r = await fetch(`/sharedfiles/itemedittext/?id=${encodeURIComponent(ITEM)}&language=${lid}`, { credentials: 'same-origin', cache: 'no-store' });
+      const r = await fetch(new URL(`/sharedfiles/itemedittext/?id=${encodeURIComponent(ITEM)}&language=${lid}`, location.href).href, { credentials: 'same-origin', cache: 'no-store' });
       if (r.status === 429 || r.status >= 500) { last = new Error('HTTP ' + r.status); await sleep(1500 * (a + 1)); continue; }
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return parseEditPage(await r.text(), lid);
@@ -2245,7 +2245,7 @@ async function postLang(l) {
     id: ITEM, sessionid: SESSION, language: String(l.id),
     title: l.title.trim(), description: l.desc.replace(/\n/g, '\r\n'), // как браузер при отправке формы
   });
-  const r = await fetch('/sharedfiles/itemedittext/', { method: 'POST', body, credentials: 'same-origin' });
+  const r = await fetch(new URL('/sharedfiles/itemedittext/', location.href).href, { method: 'POST', body, credentials: 'same-origin' });
   if (!r.ok) throw new Error('HTTP ' + r.status);
 }
 
