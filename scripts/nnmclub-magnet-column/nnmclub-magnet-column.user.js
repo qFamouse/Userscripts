@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NNM-Club Magnet Column
 // @namespace    https://github.com/qFamouse/
-// @version      1.1
+// @version      1.2
 // @description  Adds a magnet link column on NNM-Club: next to DL on the tracker, next to Topic on the top releases page
 // @description:ru Добавляет колонку с magnet-ссылкой на NNM-Club: рядом с DL на трекере и рядом с «Тема» на странице популярного
 // @author       Famouse
@@ -31,7 +31,7 @@
     // В списке трекера magnet нет — берём со страницы раздачи (viewtopic.php?t=...)
     function fetchMagnet(topicUrl) {
         if (!cache.has(topicUrl)) {
-            const p = fetch(topicUrl, { credentials: 'include' })
+            const p = fetch(new URL(topicUrl, location.href).href, { credentials: 'include' })
                 .then(r => {
                     if (!r.ok) throw new Error('HTTP ' + r.status);
                     return r.text();
