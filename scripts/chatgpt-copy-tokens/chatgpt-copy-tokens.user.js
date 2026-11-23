@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Copy Tokens
 // @namespace    https://github.com/qFamouse/
-// @version      1.1
+// @version      1.1.1
 // @description  Two ChatGPT-styled buttons to copy the accessToken and refreshToken (sessionToken) of the current session
 // @description:ru Две аккуратные кнопки в стиле ChatGPT для копирования accessToken и refreshToken (sessionToken) текущей сессии
 // @author       Famouse
@@ -37,7 +37,8 @@
 
   // ---------- получение сессии ----------
   async function getSession() {
-    const res = await fetch('/api/auth/session', {
+    // Firefox: в песочнице userscript относительные адреса в fetch не работают («is not a valid URL») — нужен абсолютный
+    const res = await fetch(new URL('/api/auth/session', location.href).href, {
       credentials: 'include',
       cache: 'no-store',
       headers: { accept: 'application/json' },
