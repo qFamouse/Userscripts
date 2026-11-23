@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name           Ozon Orders Duplicates
 // @namespace      https://github.com/qFamouse/
-// @version        3.1.0
+// @version        3.3.0
 // @description    Orders page: merges identical products, compares prices, shows the current price, suggests what to refuse and what to reorder, links open in new tabs (middle click works too)
 // @description:ru Страница «Заказы»: объединяет одинаковые товары, сравнивает цены, показывает текущую цену, подсказывает от чего отказаться и что перезаказать, ссылки открываются в новых вкладках (в том числе средней кнопкой мыши)
 // @author         Famouse
@@ -56,6 +56,14 @@
   const imgIdFromUrl = (u) => { const m = IMG_RE.exec(u || ''); return m ? m[1] : null; };
   const imgId = (img) => imgIdFromUrl((img.getAttribute('srcset') || '') + ' ' + (img.getAttribute('src') || ''));
   const onOrderList = () => /\/my\/orderlist/.test(location.pathname);
+  // вкладка «Завершённые» (selectedTab=archive): полученные и отменённые заказы скрипту не нужны
+  const onArchiveTab = () => {
+    const m = /[?&]selectedTab=(\w+)/.exec(location.search);
+    if (m) return m[1] === 'archive';
+    const n = document.querySelector('[id^="state-tabsSelector"][data-state]');
+    const d = n && jparse(n.getAttribute('data-state'));
+    return !!(d && d.tabs && d.tabs.selectedTabIndex === 1);
+  };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const h = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
@@ -72,13 +80,19 @@
 
   /* ---------- состояние страницы Ozon (data-state / composer-api) ---------- */
   // Ozon кладёт данные каждого виджета в JSON: на странице (div#state-… [data-state]) и в composer-api.
+  // Firefox: в песочнице userscript относительные адреса в fetch не работают («is not a valid URL») — нужны абсолютные
+  const absUrl = (p) => new URL(p, location.origin).href;
+  const fetchT = (p, opts) => Promise.race([
+    fetch(absUrl(p), Object.assign({ credentials: 'include' }, opts)),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('timeout ' + p)), 20000)),
+  ]);
   async function fetchJson(path) {
-    const r = await fetch('/api/composer-api.bx/page/json/v2?url=' + encodeURIComponent(path), { credentials: 'include' });
+    const r = await fetchT('/api/composer-api.bx/page/json/v2?url=' + encodeURIComponent(path));
     if (!r.ok) throw new Error('composer ' + r.status);
     return r.json();
   }
   async function fetchHtml(path) {
-    const r = await fetch(path, { credentials: 'include', headers: { Accept: 'text/html' } });
+    const r = await fetchT(path, { headers: { Accept: 'text/html' } });
     if (!r.ok) throw new Error(path + ' ' + r.status);
     return r.text();
   }
@@ -165,7 +179,7 @@
 
   /* --- страница товара: текущая цена --- */
   function extractWebPrice(states, doc) {
-    const st = states.find((s) => /^webPrice/i.test(s.key));
+    const st = states.find((s) => /^webPrice(?:-|$)/i.test(s.key));   // точное имя: webPriceDecreasedCompact («Стало дешевле») цены не содержит
     if (st) {
       const d = st.data;
       if (d.isAvailable === false) return { avail: false };
@@ -179,13 +193,25 @@
   }
 
   /* ---------- разбор страницы «Заказы» ---------- */
-  const HDR_RE = /^(Можно забирать|Доставим|Доставка|Отмен|Возврат|В пути|Доставлен|Ожида|Передаётся)/i;
+  const HDR_RE = /^(Можно забирать|Доставим|Доставка|Отмен|Возврат|В пути|Доставлен|Получен|Ожида|Передаётся)/i;
   const headerSpan = (e) => [...e.querySelectorAll('span')].find((sp) => !sp.children.length && HDR_RE.test(norm(sp.textContent).trim()));
   const findPriceIn = (e) => {
     for (const sp of e.querySelectorAll('span')) { if (sp.children.length) continue; const p = parsePrice(sp.textContent); if (p) return p; }
     return null;
   };
   const bigImg = (img) => { const m = (img.getAttribute('srcset') || '').match(/https?:\/\/\S+/); return m ? m[0] : img.currentSrc || img.src; };
+
+  // статус позиции: ready — можно забирать, transit — в пути; получено и отменено/возврат скрипту не интересуют
+  const CANCEL_RE = /отмен|возврат/i;
+  const DONE_RE = /^(?:получен|вручен|доставлен(?!\s+в\s+(?:пункт|постамат)))[оаы]?(?![а-яё])/i;
+  const kindOf = (orderStatus, itemStatus) => {
+    if (CANCEL_RE.test(orderStatus) || CANCEL_RE.test(itemStatus)) return 'cancelled';
+    if (DONE_RE.test(itemStatus)) return 'done';
+    if (/можно забирать/i.test(orderStatus) || /хранится/i.test(itemStatus)) return 'ready';
+    if (DONE_RE.test(orderStatus)) return 'done';
+    return 'transit';
+  };
+  const isActive = (it) => it.kind === 'ready' || it.kind === 'transit';
 
   function scan() {
     const roots = [...document.querySelectorAll('[data-widget="orderList"]')];
@@ -210,13 +236,13 @@
         const nos = card ? [...new Set([...card.querySelectorAll('a[href*="orderNumber="]')].map((a) => orderNoFromLink(a.href)).filter(Boolean))] : [];
         const small = node.querySelector('[class*="tsCompact400Small"]');
         const itemStatus = small ? clean(small.textContent) : '';
-        const all = orderStatus + ' ' + itemStatus;
-        const cancelled = /отмен|возврат/i.test(all);
-        const ready = !cancelled && (/можно забирать/i.test(orderStatus) || /хранится/i.test(itemStatus));
+        // kind считается по статусу заказа и позиции (см. kindOf)
+        const kind = kindOf(orderStatus, itemStatus);
+        // получено и отмена отсеиваются дальше через isActive
         items.push({
           el: node, cardEl: card, id: imgId(img), imgUrl: bigImg(img), price, orderStatus, itemStatus,
           directNo: nos.length === 1 ? nos[0] : null, orderNo: null, orderCands: [], ambiguous: false,
-          kind: cancelled ? 'cancelled' : ready ? 'ready' : 'transit',
+          kind,
         });
       });
     });
@@ -302,15 +328,18 @@
         res = extractWebPrice(statesFromDoc(doc), doc);
       } catch (e) { log('price html', sku, e.message); }
     }
+    log('цена', sku, res);
     if (res) { priceCache[sku] = { ...res, t: Date.now() }; saveAll(); return priceCache[sku]; }
     failSku.set(sku, Date.now() + 10 * 60 * 1000);
     return null;
   }
 
   async function enrich(items) {
+    if (running) log('enrich пропущен: предыдущая загрузка ещё не завершилась');
     if (running || (!CFG.loadDetails && !CFG.currentPrices)) return;
     running = true;
-    let changed = false;
+    log('enrich старт', { items: items.length, sku: items.map((it) => it.sku), pending: items.filter((i) => i.pending).length });
+    let changed = false, failedPrices = 0, totalPrices = 0;
     try {
       // 1) страницы заказов: названия, SKU и точное соответствие «товар → заказ»
       if (CFG.loadDetails) {
@@ -334,13 +363,14 @@
       // 2) текущие цены
       if (CFG.currentPrices) {
         const skus = [...new Set(items.map((it) => it.sku).filter(Boolean))].filter((s) => !priceFresh(s));
+        totalPrices = skus.length;
         for (let i = 0; i < skus.length; i++) {
           setStatus(`Загружаю цены ${i + 1}/${skus.length}…`);
-          if (await fetchCurrentPrice(skus[i])) changed = true;
+          if (await fetchCurrentPrice(skus[i])) changed = true; else failedPrices++;
           await sleep(CFG.requestDelayMs);
         }
       }
-    } finally { running = false; setStatus(''); }
+    } finally { running = false; setStatus(failedPrices ? `Не удалось узнать цену: ${failedPrices} из ${totalPrices} (включите debug в настройках скрипта)` : ''); }
     if (changed) { lastSig = ''; render(); }
   }
 
@@ -352,7 +382,7 @@
   function groupItems(items) {
     const map = new Map();
     items.forEach((it) => {
-      if (it.kind === 'cancelled') return;
+      if (!isActive(it)) return;
       const key = it.sku ? 'sku:' + it.sku : 'img:' + it.id;
       if (!map.has(key)) map.set(key, []);
       map.get(key).push(it);
@@ -544,13 +574,13 @@
   }
 
   function render() {
-    if (!onOrderList()) { document.getElementById('ozx-view')?.remove(); document.querySelectorAll('.ozx-orig-hidden').forEach((n) => n.classList.remove('ozx-orig-hidden')); return; }
+    if (!onOrderList() || onArchiveTab()) { document.getElementById('ozx-view')?.remove(); document.querySelectorAll('.ozx-orig-hidden').forEach((n) => n.classList.remove('ozx-orig-hidden')); return; }
     const roots = [...document.querySelectorAll('[data-widget="orderList"]')];
     if (!roots.length) return;
     const items = scan();
     assignOrders(items, getListCards());
     items.forEach(attachMeta);
-    const active = items.filter((i) => i.kind !== 'cancelled');
+    const active = items.filter(isActive);
     const sig = mode + filter + JSON.stringify(items.map((i) => [i.id, i.price && i.price.value, i.kind, i.itemStatus, i.orderStatus, i.orderNo, i.ambiguous, i.sku, i.pending, i.meta && i.meta.title, currentOf(i.sku)]));
     if (observer) observer.disconnect();
     try {
@@ -590,7 +620,11 @@
         bar.appendChild(h('span', 'ozx-status', esc(statusText))).id = 'ozx-status';
         const rf = h('button', 'ozx-refresh', '↻ цены');
         rf.title = 'Заново узнать текущие цены';
-        rf.onclick = () => { Object.keys(priceCache).forEach((k) => { priceCache[k].t = 0; }); failSku.clear(); lastSig = ''; render(); };
+        rf.onclick = () => {
+          Object.keys(priceCache).forEach((k) => delete priceCache[k]);   // забыть все цены
+          failSku.clear(); triedOrders.clear(); saveAll();                // и повторить неудавшиеся запросы
+          setStatus('Обновляю цены…'); lastSig = ''; render();
+        };
         bar.appendChild(rf);
         view.appendChild(bar);
 
