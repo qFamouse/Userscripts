@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ozon Copy Data
 // @namespace    https://github.com/qFamouse/
-// @version      2.0.1
+// @version      2.1.0
 // @description  Copies data from an Ozon product card or directly from catalog/search tiles
 // @description:ru Копирование данных с карточки товара Ozon и прямо из каталога/поиска
 // @author       Famouse
@@ -42,7 +42,10 @@
         copyComposition: true,
         copyComplectation: true,
         copyUsage: true,
-        copyCharacteristics: true
+        copyCharacteristics: true,
+        copyReviews: true,      // отзывы (если загружены) попадают в текст и CSV
+        fetchReviews: false,    // грузить отзывы сразу при добавлении товара (+запросы к Ozon)
+        reviewsMax: 20          // сколько отзывов загружать на товар
     };
 
     // поле данных -> ключ настройки
@@ -50,7 +53,7 @@
         title: 'copyTitle', article: 'copyArticle', brand: 'copyBrand', brandVerified: 'copyBrandVerified', category: 'copyCategory',
         price: 'copyPrice', oldPrice: 'copyOldPrice', rating: 'copyRating', url: 'copyUrl',
         image: 'copyImage', description: 'copyDescription', composition: 'copyComposition',
-        complectation: 'copyComplectation', usage: 'copyUsage', characteristics: 'copyCharacteristics'
+        complectation: 'copyComplectation', usage: 'copyUsage', characteristics: 'copyCharacteristics', reviews: 'copyReviews'
     };
 
     const SECTION_NAMES = ['Состав', 'Комплектация', 'Способ применения'];
@@ -107,7 +110,7 @@
 
     // ─── Лог для диагностики ──────────────────────────────────────────────────
 
-    const VERSION = '2.0.1';
+    const VERSION = '2.1.0';
     const LOG = [];
     const scrollSources = new Set();
     let debugOn = !!GM_getValue('ozon_copy_debug', false);
@@ -506,6 +509,365 @@
 
     const cache = new Map(); // path -> Promise<data>
 
+    // ─── Отзывы и CSV [csv+reviews 2.1.0] ─────────────────────────────────────────────
+
+    const REVIEW_TEXT_LIMIT = 5;    // сколько отзывов попадает в текстовый вывод (берутся самые низкие оценки)
+    const REVIEW_SNIPPET = 250;     // максимальная длина одного отзыва в тексте и в CSV
+    const REVIEW_PAGES_MAX = 15;    // предохранитель пагинации
+    const REVIEW_WIDGET_RE = /review/i;
+    const CSV_SEP = ';';            // для русского Excel; в pandas: sep=';', decimal=',', encoding='utf-8-sig'
+
+    const reviewsUrl = path => path.replace(/\/?$/, '/') + 'reviews/';
+
+    // Структура отзывов на Ozon не зафиксирована: ищем по форме объекта (оценка 1–5 + поля текста),
+    // а не по конкретным путям. Если ничего не находится — смотри «Диагностика отзывов».
+    function isReviewLike(o) {
+        if (!o || typeof o !== 'object' || Array.isArray(o)) return false;
+        const c = o.content && typeof o.content === 'object' && !Array.isArray(o.content) ? o.content : o;
+        const score = Number(c.score ?? o.score ?? c.rating ?? o.rating);
+        const hasTextKey = ['comment', 'text', 'positive', 'negative'].some(k => k in c);
+        return hasTextKey && Number.isInteger(score) && score >= 1 && score <= 5;
+    }
+
+    function toReview(o) {
+        const c = o.content && typeof o.content === 'object' && !Array.isArray(o.content) ? o.content : o;
+        const str = v => typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '';
+        const date = o.publishedAt ?? o.createdAt ?? o.created ?? o.date ?? c.publishedAt ?? c.createdAt ?? null;
+        return {
+            id: String(o.uuid ?? o.id ?? o.reviewUuid ?? c.uuid ?? ''),
+            score: Number(c.score ?? o.score ?? c.rating ?? o.rating),
+            text: str(c.comment ?? c.text),
+            pros: str(c.positive),
+            cons: str(c.negative),
+            photos: Array.isArray(c.photos) ? c.photos.length : 0,
+            date: date != null ? String(date) : null
+        };
+    }
+
+    function collectReviews(node, out) {
+        if (Array.isArray(node)) { node.forEach(n => collectReviews(n, out)); return; }
+        if (!node || typeof node !== 'object') return;
+        if (isReviewLike(node)) { out.push(toReview(node)); return; }
+        Object.values(node).forEach(v => collectReviews(v, out));
+    }
+
+    // Состояния виджетов страницы отзывов (с догрузкой отложенных — так же, как в loadStates)
+    async function reviewStates(page) {
+        const raw = page.widgetStates || {};
+        const asyncMap = collectAsync(page.layout);
+        const states = {};
+        for (const id of new Set([...Object.keys(raw), ...Object.keys(asyncMap)])) {
+            if (!REVIEW_WIDGET_RE.test(id)) continue;
+            let st = tryParse(raw[id]);
+            if (!st && asyncMap[id]) {
+                try {
+                    const w = await fetchJson(
+                        '/api/composer-api.bx/widget/json/v2?widgetStateId=' + encodeURIComponent(id),
+                        { method: 'POST', body: JSON.stringify({ asyncData: asyncMap[id] }) }
+                    );
+                    st = tryParse(w.widgetStates?.[id]) || w.state || w;
+                } catch {}
+            }
+            if (st) states[id] = st;
+        }
+        // Запасной вариант: виджета с «review» в имени нет — просматриваем всё, что пришло
+        if (!Object.keys(states).length) {
+            for (const id of Object.keys(raw)) {
+                const st = tryParse(raw[id]);
+                if (st) states[id] = st;
+            }
+        }
+        return states;
+    }
+
+    // Загружает до max отзывов, листая ?page=N, пока появляются новые. Вызывать внутри очереди (enqueue).
+    async function loadReviews(path, max) {
+        max = Math.max(1, Math.min(200, Number(max) || 20));
+        const out = [];
+        const seenKeys = new Set();
+        for (let page = 1; page <= REVIEW_PAGES_MAX && out.length < max; page++) {
+            const url = reviewsUrl(path) + (page > 1 ? '?page=' + page : '');
+            let resp;
+            try {
+                resp = await fetchJson('/api/entrypoint-api.bx/page/json/v2?url=' + encodeURIComponent(url));
+            } catch (e) {
+                if (page === 1) throw e;
+                break;
+            }
+            const found = [];
+            collectReviews(await reviewStates(resp), found);
+            let fresh = 0;
+            for (const r of found) {
+                const key = r.id || [r.score, r.text, r.pros, r.cons].join('|');
+                if (seenKeys.has(key)) continue;
+                seenKeys.add(key);
+                out.push(r);
+                fresh++;
+            }
+            log('reviews-page', { path, page, found: found.length, fresh, total: out.length });
+            if (!fresh) break;
+            await sleep(300 + Math.random() * 300);
+        }
+        return out.slice(0, max);
+    }
+
+    // Для автозагрузки при добавлении товара: сбой отзывов не должен терять сам товар
+    async function loadReviewsSafe(path) {
+        try {
+            return await loadReviews(path, settings.reviewsMax);
+        } catch (e) {
+            log('reviews-error', { path, status: e.status || null, message: String((e && e.message) || e) });
+            if (e && (e.status === 429 || e.status === 403)) toast('Ozon ограничил запросы: отзывы не загружены', 'warning', { ms: 4000 });
+            return null;
+        }
+    }
+
+    function reviewStats(list) {
+        const n = list.length;
+        const avg = n ? list.reduce((s, r) => s + r.score, 0) / n : 0;
+        const low = list.filter(r => r.score <= 3).length;
+        return { n, avg: Math.round(avg * 10) / 10, low, lowPct: n ? Math.round(low / n * 100) : 0 };
+    }
+
+    function reviewSummary(list) {
+        const s = reviewStats(list);
+        return `Отзывов загружено: ${s.n} · средняя ${s.avg} · 1–3★: ${s.lowPct}%`;
+    }
+
+    function reviewSnippet(r, max = REVIEW_SNIPPET) {
+        const parts = [];
+        if (r.text) parts.push(r.text);
+        if (r.pros) parts.push('Плюсы: ' + r.pros);
+        if (r.cons) parts.push('Минусы: ' + r.cons);
+        const s = parts.join(' / ');
+        return s.length > max ? s.slice(0, max - 1) + '…' : s;
+    }
+
+    const worstReviews = (list, k) =>
+        list.filter(r => r.text || r.pros || r.cons).slice().sort((a, b) => a.score - b.score).slice(0, k);
+
+    function reviewTextLines(list) {
+        const s = reviewStats(list);
+        const lines = [`\nОтзывы (загружено ${s.n}, средняя ${s.avg}, 1–3★: ${s.lowPct}%; ниже самые низкие оценки):`];
+        worstReviews(list, REVIEW_TEXT_LIMIT).forEach(r => lines.push(`  [${r.score}★] ${reviewSnippet(r)}`));
+        return lines;
+    }
+
+    // Догрузка отзывов для товаров, уже лежащих в буфере (force — перезагрузить и те, где они есть)
+    async function loadBufferReviews(force = false) {
+        if (ui.bulk) { bulkCancel = true; return; }
+
+        const items = bufItems();
+        const todo = items
+            .filter(i => i.data && i.article && (force || !Array.isArray(i.data.reviews)))
+            .map(i => ({ article: i.article, path: productPathFromHref(i.data.url || '') || `/product/${i.article}/` }));
+        const legacy = items.filter(i => !i.data).length;
+
+        if (!todo.length) {
+            toast(items.length ? 'Отзывы уже загружены' + (legacy ? ` (старых записей без данных: ${legacy})` : '') : 'Буфер пуст', 'info');
+            return;
+        }
+
+        ui.bulk = { done: 0, total: todo.length, label: 'Загрузка отзывов' };
+        bulkCancel = false;
+        scheduleRefresh();
+
+        let ok = 0, empty = 0, failed = 0, blocked = false;
+        for (const t of todo) {
+            if (bulkCancel) break;
+            try {
+                const reviews = await enqueue(() => loadReviews(t.path, settings.reviewsMax));
+                const cur = bufItems();
+                const idx = cur.findIndex(i => i.article === t.article);
+                if (idx >= 0) bufSave(cur.map((it, k) => k === idx ? { ...it, data: { ...it.data, reviews } } : it));
+                if (reviews.length) ok++; else empty++;
+            } catch (err) {
+                failed++;
+                console.error('[OzonCopyData]', t.path, err);
+                if (err.status === 429 || err.status === 403) { blocked = true; break; }
+            }
+            ui.bulk.done++;
+            scheduleRefresh();
+        }
+
+        const stopped = bulkCancel;
+        ui.bulk = null;
+        scheduleRefresh();
+
+        if (blocked) toast(`Ozon ограничил запросы. Загружено: ${ok}`, 'error', { ms: 5000 });
+        else if (stopped) toast(`Остановлено. Загружено: ${ok}`, 'warning');
+        else if (!ok && empty) toast('Отзывы не найдены. Запусти «Диагностика отзывов» в меню скрипта', 'warning', { ms: 6000 });
+        else toast(`Отзывы загружены: ${ok}${empty ? `, пусто: ${empty}` : ''}${failed ? `, ошибок: ${failed}` : ''}`, failed ? 'warning' : 'success');
+    }
+
+    async function debugReviews() {
+        const path = isProductPage() ? productPathFromHref(location.href) : [...seenPaths()][0];
+        if (!path) { toast('Нет товара для диагностики', 'warning'); return; }
+        try {
+            const page = await fetchJson('/api/entrypoint-api.bx/page/json/v2?url=' + encodeURIComponent(reviewsUrl(path)));
+            const states = await reviewStates(page);
+            const found = [];
+            collectReviews(states, found);
+            const dump = {
+                path,
+                requested: reviewsUrl(path),
+                topLevelKeys: Object.keys(page),
+                nextPage: page.nextPage ?? null,
+                widgetStateKeys: Object.keys(page.widgetStates || {}),
+                asyncStateIds: Object.keys(collectAsync(page.layout)),
+                usedStateKeys: Object.keys(states),
+                parsedCount: found.length,
+                parsedSample: found.slice(0, 5),
+                states: Object.fromEntries(Object.entries(states).map(([k, v]) => [k, JSON.stringify(v).slice(0, 15000)])),
+                log: LOG.filter(x => /^reviews/.test(x.type)).slice(-30)
+            };
+            await copyToClipboard(JSON.stringify(dump, null, 2));
+            toast(`Дамп отзывов скопирован (распознано: ${found.length})`, 'success');
+        } catch (err) {
+            toast('Ошибка диагностики отзывов: ' + err.message, 'error');
+        }
+    }
+
+    // ─── CSV ──────────────────────────────────────────────────────────────────
+
+    const moneyNum = s => {
+        if (s == null) return null;
+        const m = String(s).replace(/[\s\u00a0\u202f]/g, '').match(/\d+(?:[.,]\d+)?/);
+        return m ? Number(m[0].replace(',', '.')) : null;
+    };
+    const moneyCur = s => s == null ? '' : String(s).replace(/[\d\s\u00a0\u202f.,]/g, '').trim();
+
+    // '4.8 (41 791 отзывов)' -> { value: 4.8, count: 41791 }
+    function ratingParts(d) {
+        const s = d.rating == null ? '' : String(d.rating);
+        const v = s.match(/^\s*(\d+(?:[.,]\d+)?)/);
+        const c = s.match(/(\d[\d\s\u00a0\u202f]*)\s*отзыв/);
+        return {
+            value: v ? Number(v[1].replace(',', '.')) : null,
+            count: c ? Number(c[1].replace(/[\s\u00a0\u202f]/g, '')) : null
+        };
+    }
+
+    // Запись старого (текстового) буфера -> объект данных, насколько получается разобрать
+    function parseLegacyText(text) {
+        const d = {};
+        const line = re => text.match(re)?.[1]?.trim() || null;
+        d.title = line(/^Название:[ \t]*(.+)$/m);
+        d.article = line(/^Артикул:[ \t]*(\d+)/m);
+        d.brand = line(/^Бренд:[ \t]*(.+)$/m);
+        d.brandVerified = /^Бренд проверен:/m.test(text) ? true : null;
+        d.category = line(/^Категория:[ \t]*(.+)$/m);
+        d.price = line(/^Цена:[ \t]*(.+)$/m);
+        d.oldPrice = line(/^Старая цена:[ \t]*(.+)$/m);
+        d.rating = line(/^Рейтинг:[ \t]*(.+)$/m);
+        d.url = line(/^URL:[ \t]*(\S+)/m);
+        d.image = line(/^Изображение:[ \t]*(\S+)/m);
+
+        const SECS = 'Описание|Состав|Комплектация|Способ применения|Характеристики';
+        const section = name => {
+            const m = text.match(new RegExp('(?:^|\\n)' + name + ':\\n([\\s\\S]*?)(?=\\n\\n(?:' + SECS + '):|$)'));
+            return m ? m[1].trim() : null;
+        };
+        d.description = section('Описание');
+        d.composition = section('Состав');
+        d.complectation = section('Комплектация');
+        d.usage = section('Способ применения');
+        const ch = section('Характеристики');
+        if (ch) {
+            d.characteristics = {};
+            ch.split('\n').forEach(l => {
+                const m = l.match(/^\s*([^:]+):\s*(.*)$/);
+                if (m) d.characteristics[m[1].trim()] = m[2].trim();
+            });
+        }
+        return d;
+    }
+
+    const itemData = item => item.data || parseLegacyText(item.text || '');
+
+    const csvNum = n => (n == null || Number.isNaN(n)) ? '' : String(n).replace('.', ',');
+
+    function csvCell(v) {
+        if (v == null) return '';
+        let s = typeof v === 'number' ? csvNum(v) : String(v);
+        s = s.replace(/\s*[\r\n]+\s*/g, ' | ').trim();
+        if (s.length > 32000) s = s.slice(0, 32000);
+        // Текст с Ozon не доверенный: не даём Excel принять его за формулу
+        if (/^[=+@]/.test(s) || /^-(?![\d.,])/.test(s)) s = "'" + s;
+        return /[;"\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    }
+
+    // [поле данных, заголовок, функция]. Колонка попадает в CSV, если включено соответствующее поле на вкладке «Поля»
+    const CSV_COLUMNS = [
+        ['article',       'Артикул',        d => d.article],
+        ['title',         'Название',       d => d.title],
+        ['brand',         'Бренд',          d => d.brand],
+        ['brandVerified', 'Бренд проверен', d => d.brandVerified ? 'да' : ''],
+        ['category',      'Категория',      d => d.category],
+        ['price',         'Цена',           d => moneyNum(d.price)],
+        ['price',         'Валюта',         d => moneyCur(d.price)],
+        ['oldPrice',      'Старая цена',    d => moneyNum(d.oldPrice)],
+        ['rating',        'Рейтинг',        d => ratingParts(d).value],
+        ['rating',        'Всего отзывов',  d => ratingParts(d).count],
+        ['reviews',       'Загружено отзывов',          d => Array.isArray(d.reviews) ? d.reviews.length : null],
+        ['reviews',       'Средняя оценка загруженных', d => d.reviews?.length ? reviewStats(d.reviews).avg : null],
+        ['reviews',       'Доля 1-3 звезды, %',         d => d.reviews?.length ? reviewStats(d.reviews).lowPct : null],
+        ['reviews',       'Негативные отзывы',          d => d.reviews?.length
+            ? worstReviews(d.reviews, REVIEW_TEXT_LIMIT).filter(r => r.score <= 3).map(r => `[${r.score}] ${reviewSnippet(r, 200)}`).join(' // ')
+            : null],
+        ['url',           'URL',            d => d.url],
+        ['image',         'Изображение',    d => d.image],
+        ['composition',   'Состав',         d => d.composition],
+        ['complectation', 'Комплектация',   d => d.complectation],
+        ['usage',         'Способ применения', d => d.usage],
+        ['description',   'Описание',       d => d.description]
+    ];
+
+    function buildCsv() {
+        const rows = bufItems().map(i => applySettings(itemData(i)));
+        const hasReviews = rows.some(d => Array.isArray(d.reviews) && d.reviews.length);
+        const cols = CSV_COLUMNS.filter(([f]) => settings[FIELD_TO_SETTING[f]] && (f !== 'reviews' || hasReviews));
+
+        // Характеристики: по колонке на каждое встретившееся название, самые частые — левее
+        let charKeys = [];
+        if (settings.copyCharacteristics) {
+            const freq = new Map();
+            rows.forEach(d => Object.keys(d.characteristics || {}).forEach(k => freq.set(k, (freq.get(k) || 0) + 1)));
+            charKeys = [...freq.entries()].filter(([k]) => k !== 'Артикул').sort((a, b) => b[1] - a[1]).map(([k]) => k);
+        }
+        const taken = new Set(cols.map(c => c[1]));
+        const charHeads = charKeys.map(k => taken.has(k) ? k + ' (хар.)' : k);
+
+        const lines = [[...cols.map(c => c[1]), ...charHeads].map(csvCell).join(CSV_SEP)];
+        rows.forEach(d => {
+            const cells = cols.map(c => c[2](d));
+            charKeys.forEach(k => cells.push(d.characteristics?.[k] ?? ''));
+            lines.push(cells.map(csvCell).join(CSV_SEP));
+        });
+        return lines.join('\r\n');
+    }
+
+    function downloadCsv() {
+        if (!bufCount()) { toast('Буфер пуст', 'warning'); return; }
+        // BOM нужен, чтобы Excel открыл файл как UTF-8
+        const blob = new Blob(['\uFEFF' + buildCsv()], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `ozon-buffer-${new Date().toISOString().slice(0, 10)}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        sleep(1000).then(() => URL.revokeObjectURL(url));
+        toast(`CSV: строк ${bufCount()}`, 'success');
+    }
+
+    async function copyCsv() {
+        if (!bufCount()) { toast('Буфер пуст', 'warning'); return; }
+        await copyToClipboard(buildCsv());
+        toast('CSV скопирован', 'success');
+    }
+
     function fill(target, extra) {
         for (const k in extra) if (target[k] == null) target[k] = extra[k];
         return target;
@@ -537,6 +899,7 @@
 
             data.url = data.url ?? location.origin + path;
             data.article = data.article ?? articleFromPath(path);
+            if (settings.fetchReviews) data.reviews = await loadReviewsSafe(path);
             return data;
         });
 
@@ -573,6 +936,8 @@
                 result.push(`  ${key}: ${value}`);
             }
         }
+
+        if (data.reviews?.length) result.push(...reviewTextLines(data.reviews));
 
         return result.join('\n');
     }
@@ -613,7 +978,9 @@
         stop:     '<rect x="6" y="6" width="12" height="12" rx="2"/>',
         list:     '<path d="M4 6h16M4 12h16M4 18h10"/>',
         spin:     '<path d="M12 3a9 9 0 1 0 9 9"/>',
-        scroll:   '<path d="M12 5v14M6 13l6 6 6-6"/>'
+        scroll:   '<path d="M12 5v14M6 13l6 6 6-6"/>',
+        table:    '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/>',
+        chat:     '<path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H10l-4 4v-4a2 2 0 0 1-2-2z"/>'
     };
 
     const icon = name => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICON_PATHS[name]}</svg>`;
@@ -694,7 +1061,7 @@
         .dock .btn:not(.primary):not(.ok):hover { background: var(--soft); color: var(--fg); }
         .dock .btn.danger:hover { color: var(--danger); }
 
-        .drawer { position: fixed; top: 0; right: 0; height: 100vh; width: 400px; max-width: 100vw; z-index: 2147483001;
+        .drawer { position: fixed; top: 0; right: 0; height: 100vh; width: 440px; max-width: 100vw; z-index: 2147483001;
                   background: var(--bg); border-left: 1px solid var(--line); box-shadow: var(--shadow);
                   display: flex; flex-direction: column; transform: translateX(105%); transition: transform .2s ease; visibility: hidden; }
         .drawer.open { transform: none; visibility: visible; }
@@ -735,6 +1102,8 @@
         .chip.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
         .chip.on .i { opacity: 1; }
         .hint { color: var(--muted); font-size: 12px; margin-top: 12px; }
+        .sect { margin-top: 16px; }
+        .sub { font-weight: 700; margin-bottom: 8px; }
 
         .toasts { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2147483002;
                   display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
@@ -930,6 +1299,7 @@
         { key: 'copyComposition',     label: 'Состав' },
         { key: 'copyComplectation',   label: 'Комплектация' },
         { key: 'copyUsage',           label: 'Способ применения' },
+        { key: 'copyReviews',         label: 'Отзывы' },
         { key: 'copyCharacteristics', label: 'Характеристики' }
     ];
 
@@ -951,7 +1321,7 @@
         const { done, total } = ui.bulk;
         return h('div', { class: 'card' },
             h('div', { class: 'row' },
-                h('b', {}, `Загрузка товаров: ${done}/${total}`),
+                h('b', {}, `${ui.bulk.label || 'Загрузка товаров'}: ${done}/${total}`),
                 h('button', { class: 'btn danger', onClick: () => { bulkCancel = true; } }, ic('stop'), 'Стоп')),
             h('div', { class: 'progress' }, h('i', { style: `width:${total ? Math.round(done / total * 100) : 0}%` })));
     }
@@ -980,7 +1350,7 @@
                         onClick: () => { open ? ui.expanded.delete(key) : ui.expanded.add(key); renderDrawer(); }
                     },
                     h('div', { class: 'n' }, info.title || (art ? `Артикул ${art}` : itemText(item).slice(0, 60))),
-                    h('div', { class: 'm' }, [art && `№ ${art}`, info.price].filter(Boolean).join(' · ')),
+                    h('div', { class: 'm' }, [art && `№ ${art}`, info.price, item.data?.reviews && ('отзывов: ' + item.data.reviews.length)].filter(Boolean).join(' · ')),
                     open && h('pre', { onClick: e => e.stopPropagation() }, itemText(item))),
                 h('div', { class: 'acts' },
                     href && h('a', { class: 'icon-btn', href, target: '_blank', rel: 'noopener', title: 'Открыть на Ozon' }, ic('external')),
@@ -1028,6 +1398,12 @@
                 onClick: async () => { await copyToClipboard(bufRaw()); toast(`Скопировано товаров: ${n}`, 'success'); }
             }, ic('copy'), 'Копировать всё'),
             h('button', { class: 'btn', disabled: !has, title: 'Скачать .txt', onClick: downloadBuffer }, ic('download')),
+            h('button', { class: 'btn', style: 'padding:0 12px', disabled: !has, title: 'Скачать .csv (Excel / анализ)', onClick: downloadCsv }, ic('table')),
+            h('button', {
+                class: 'btn', style: 'padding:0 12px', disabled: !has,
+                title: ui.bulk ? 'Остановить' : 'Догрузить отзывы для товаров в буфере (Shift: перезагрузить для всех)',
+                onClick: e => loadBufferReviews(e.shiftKey === true)
+            }, ic('chat')),
             clear);
     }
 
@@ -1041,7 +1417,8 @@
                 (data.price || data.oldPrice) && h('div', { class: 'prices' },
                     data.price && h('b', {}, data.price),
                     data.oldPrice && h('s', {}, data.oldPrice)),
-                data.rating && h('div', { class: 'm' }, '★ ' + data.rating)),
+                data.rating && h('div', { class: 'm' }, '★ ' + data.rating),
+                data.reviews && h('div', { class: 'm' }, reviewSummary(data.reviews))),
             h('pre', { class: 'preview-text' }, text));
     }
 
@@ -1058,6 +1435,25 @@
                 onClick: async () => { await copyToClipboard(formatData(applySettings(data))); toast('Скопировано', 'success'); }
             }, ic('copy'), 'Копировать'),
             h('a', { class: 'icon-btn', href: location.origin + path, target: '_blank', rel: 'noopener', title: 'Открыть на Ozon' }, ic('external')));
+    }
+
+    function reviewSettingsBlock() {
+        const commit = () => { saveSettings(settings); renderDrawer(); };
+        return h('div', { class: 'sect' },
+            h('div', { class: 'sub' }, 'Отзывы'),
+            h('div', { class: 'fields' },
+                h('button', {
+                    class: 'chip' + (settings.fetchReviews ? ' on' : ''),
+                    'aria-pressed': String(!!settings.fetchReviews),
+                    onClick: () => { settings.fetchReviews = !settings.fetchReviews; commit(); }
+                }, ic('check'), 'Грузить при добавлении')),
+            h('div', { class: 'm', style: 'margin:10px 0 6px' }, 'Отзывов на товар:'),
+            h('div', { class: 'presets' }, [10, 20, 50, 100].map(n =>
+                h('button', {
+                    class: 'chip' + (settings.reviewsMax === n ? ' on' : ''),
+                    onClick: () => { settings.reviewsMax = n; commit(); }
+                }, ic('check'), String(n)))),
+            h('div', { class: 'hint', style: 'margin-top:0' }, 'Каждый товар — это 1–3 дополнительных запроса к Ozon. Для уже собранного буфера используй кнопку с облачком в панели (Shift — перезагрузить для всех).'));
     }
 
     function fieldsBody() {
@@ -1079,6 +1475,7 @@
                     'aria-pressed': String(!!settings[o.key]),
                     onClick: () => { settings[o.key] = !settings[o.key]; saveSettings(settings); renderDrawer(); }
                 }, ic('check'), o.label))),
+            reviewSettingsBlock(),
             h('div', { class: 'hint' }, 'В буфер сохраняются все данные товара. Выбранные поля применяются при показе, копировании и скачивании, набор можно менять в любой момент. Записи, добавленные до версии 2.0, остаются в прежнем виде.'));
     }
 
@@ -1489,6 +1886,10 @@
             if (confirm('Очистить накопительный буфер?')) { bufClear(); toast('Буфер очищен', 'info'); }
         });
         GM_registerMenuCommand('🐞 Диагностика (дамп данных товара)', debugDump);
+        GM_registerMenuCommand('Скачать буфер в CSV', downloadCsv);
+        GM_registerMenuCommand('Скопировать буфер как CSV', copyCsv);
+        GM_registerMenuCommand('Догрузить отзывы для буфера', () => loadBufferReviews(false));
+        GM_registerMenuCommand('Диагностика отзывов (дамп)', debugReviews);
         GM_registerMenuCommand('🧩 Диагностика плиток (дамп + лог)', debugTiles);
         GM_registerMenuCommand('🔧 Логи в консоль: вкл/выкл', () => {
             debugOn = !debugOn;
